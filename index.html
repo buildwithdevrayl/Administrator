@@ -1023,6 +1023,11 @@
         </div>
 
 
+        <div id="cancellationBox" class="full-detail hidden" style="margin:12px 0;padding:12px;border:1px solid #f0c36d;border-radius:10px;background:rgba(240,195,109,.15)">
+            <small>Cancellation Request</small>
+            <p id="detailCancellation" style="margin:4px 0 0">-</p>
+        </div>
+
         <form id="reservationDecisionForm">
 
             <label for="adminRemarks">Admin Remarks</label>
@@ -1051,6 +1056,14 @@
                 >
                     <i data-lucide="check-circle"></i>
                     Approve
+                </button>
+
+                <button type="button" class="danger-outline hidden" id="rejectCancellationBtn">
+                    Keep Reservation
+                </button>
+
+                <button type="button" class="admin-btn hidden" id="approveCancellationBtn">
+                    Approve Cancellation
                 </button>
 
             </div>
