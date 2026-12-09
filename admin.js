@@ -994,7 +994,11 @@ function renderAdminUsers(items) {
 
             <td>${escapeHTML(user.userType)}</td>
 
-            <td>${escapeHTML(user.organization || "-")}</td>
+            <td>${escapeHTML(
+                String(user.userType) === "Student Organization President"
+                    ? (user.organization || "-")
+                    : (user.department || "-")
+            )}</td>
 
             <td>${escapeHTML(user.createdAt || "-")}</td>
 
@@ -1031,7 +1035,7 @@ function filterAdminUsers() {
         const email = String(user.email || "").toLowerCase();
 
         const organization = String(
-            user.organization || ""
+            (user.organization || "") + " " + (user.department || "")
         ).toLowerCase();
 
         const matchesSearch =
@@ -1041,7 +1045,7 @@ function filterAdminUsers() {
 
         const matchesType =
             !type ||
-            String(user.userType).toLowerCase().includes(type);
+            String(user.userType).toLowerCase() === type;
 
         const matchesStatus =
             !status ||
@@ -2100,7 +2104,7 @@ function initializeAdminPortal() {
 
     // User accounts
     $("userSearch")?.addEventListener("input", filterAdminUsers);
-    $("userTypeFilter")?.addEventListener("input", filterAdminUsers);
+    $("userTypeFilter")?.addEventListener("change", filterAdminUsers);
     $("userStatusFilter")?.addEventListener("change", filterAdminUsers);
 
     // Reservations
