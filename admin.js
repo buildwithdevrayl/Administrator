@@ -1166,6 +1166,7 @@ function renderAdminReservations(items) {
                 <span class="status-badge ${statusClass(item.status)}">
                     ${escapeHTML(item.status)}
                 </span>
+                ${String(item.cancellationStatus).toLowerCase() === "pending" ? "<br><small>Cancellation requested</small>" : ""}
             </td>
 
             <td>
@@ -1291,6 +1292,22 @@ function openReservationDetails(reservationId) {
     if (approveButton) approveButton.disabled = !isPending;
     if (rejectButton) rejectButton.disabled = !isPending;
 
+    // Cancellation request from the user (waiting for admin decision)
+    const cancelPending = String(item.cancellationStatus || "").toLowerCase() === "pending";
+    const cancelBox = $("cancellationBox");
+    if (cancelBox) cancelBox.classList.toggle("hidden", !item.cancellationStatus);
+    setText("detailCancellation",
+        item.cancellationStatus
+            ? `${item.cancellationStatus}: ${item.cancellationReason || "-"}`
+            : "");
+    ["approveCancellationBtn", "rejectCancellationBtn"].forEach(id => {
+        const b = $(id);
+        if (b) b.classList.toggle("hidden", !cancelPending);
+    });
+    [approveButton, rejectButton].forEach(b => {
+        if (b) b.classList.toggle("hidden", cancelPending);
+    });
+
     showElement($("reservationModal"));
 }
 
@@ -1378,6 +1395,42 @@ async function rejectReservation() {
         showAdminToast(
             result.message || "Reservation rejected."
         );
+
+        await refreshAdminData();
+
+    } catch (error) {
+        console.error(error);
+    }
+}
+
+
+async function reviewCancellation(decision) {
+
+    if (!selectedReservation) return;
+
+    const approve = decision === "approve";
+
+    if (!(await uiConfirm(
+        "The requester will be notified.",
+        {
+            title: approve ? "Approve this cancellation?" : "Keep this reservation?",
+            confirmText: approve ? "Approve Cancellation" : "Keep Reservation",
+            danger: approve
+        }
+    ))) return;
+
+    try {
+
+        const result = await adminAPI("adminReviewCancellation", {
+            adminId: currentAdmin.adminId,
+            reservationId: selectedReservation.reservationId,
+            decision,
+            adminRemarks: getValue("adminRemarks")
+        });
+
+        closeReservationDetails();
+
+        showAdminToast(result.message || "Cancellation reviewed.");
 
         await refreshAdminData();
 
@@ -2079,6 +2132,16 @@ function initializeAdminPortal() {
     $("rejectReservationBtn")?.addEventListener(
         "click",
         rejectReservation
+    );
+
+    $("approveCancellationBtn")?.addEventListener(
+        "click",
+        () => reviewCancellation("approve")
+    );
+
+    $("rejectCancellationBtn")?.addEventListener(
+        "click",
+        () => reviewCancellation("reject")
     );
 
     // Calendar
