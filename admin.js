@@ -119,6 +119,11 @@ function normalizeStatus(status) {
     return String(status || "").trim().toLowerCase();
 }
 
+// "Rejected" is shown as "Disapproved" (the stored value is unchanged).
+function statusLabel(status) {
+    return String(status) === "Rejected" ? "Disapproved" : status;
+}
+
 function statusClass(status) {
     const value = normalizeStatus(status);
 
@@ -169,7 +174,39 @@ function showAdminToast(message, type = "success") {
    4. GOOGLE APPS SCRIPT API
 ========================================================= */
 
-async function adminAPI(action, data = {}) {
+/* ---------- speed: remember the last answers for this tab ---------- */
+const DATA_PREFIX = "uvAdmin_";
+const CACHED_READS = ["getAdminDashboard", "adminGetReservations", "adminGetVenues", "adminGetUsers", "adminGetNotifications"];
+const pendingReads = new Map();   // identical requests share one trip
+
+function cached(action) {
+  try { return JSON.parse(sessionStorage.getItem(DATA_PREFIX + action)); } catch (e) { return null; }
+}
+
+function clearCachedData() {
+  pendingReads.clear();
+  CACHED_READS.forEach(a => sessionStorage.removeItem(DATA_PREFIX + a));
+}
+
+function sharedRead(action, data, send) {
+  if (!CACHED_READS.includes(action)) {
+    // Something was changed, so the remembered answers are out of date.
+    if (!/get|summary|message/i.test(action)) clearCachedData();
+    return send();
+  }
+  const key = action + JSON.stringify(data);
+  if (pendingReads.has(key)) return pendingReads.get(key);
+  const request = send().then(result => {
+    if (pendingReads.get(key) === request) {
+      try { sessionStorage.setItem(DATA_PREFIX + action, JSON.stringify(result)); } catch (e) { /* full */ }
+    }
+    return result;
+  }).finally(() => { if (pendingReads.get(key) === request) pendingReads.delete(key); });
+  pendingReads.set(key, request);
+  return request;
+}
+
+async function adminAPI(action, data = {}, { silent = false } = {}) {
 
     if (!API_URL || API_URL.includes("PASTE_YOUR")) {
         showAdminToast(
@@ -181,33 +218,34 @@ async function adminAPI(action, data = {}) {
     }
 
     try {
-        const response = await fetch(API_URL, {
-            method: "POST",
-            body: JSON.stringify({
-                action,
-                ...data
-            })
+        return await sharedRead(action, data, async () => {
+            const response = await fetch(API_URL, {
+                method: "POST",
+                body: JSON.stringify({ action, ...data })
+            });
+
+            if (!response.ok) {
+                throw new Error("Server connection failed.");
+            }
+
+            const result = await response.json();
+
+            if (result.success === false) {
+                throw new Error(result.message || "Request failed.");
+            }
+
+            return result;
         });
-
-        if (!response.ok) {
-            throw new Error("Server connection failed.");
-        }
-
-        const result = await response.json();
-
-        if (result.success === false) {
-            throw new Error(result.message || "Request failed.");
-        }
-
-        return result;
 
     } catch (error) {
         console.error("Admin API Error:", error);
 
-        showAdminToast(
-            error.message || "Unable to connect to the server.",
-            "error"
-        );
+        if (!silent) {
+            showAdminToast(
+                error.message || "Unable to connect to the server.",
+                "error"
+            );
+        }
 
         throw error;
     }
@@ -251,6 +289,13 @@ function clearAdminSession() {
 }
 
 function showAdminLogin() {
+    clearCachedData();
+    if (window.clearSavedFilters) window.clearSavedFilters();
+    activeChatUserId = "";
+    lastAdminUnread = -1;
+    adminConvSignature = "";
+    adminChatSignature = "";
+    setAdminMessageBadge(0);
     hideElement($("adminApp"));
     showElement($("adminAuth"));
 }
@@ -265,7 +310,14 @@ function showAdminApplication(restorePage = false) {
     // A fresh login always starts at the dashboard.
     const savedPage = restorePage ? localStorage.getItem(ADMIN_PAGE_KEY) : null;
 
+    // Fill the screens with the last known data while fresh data loads.
+    adminVenues = cached("adminGetVenues")?.venues || adminVenues;
+    adminNotifications = cached("adminGetNotifications")?.notifications || adminNotifications;
+
     showAdminPage(savedPage && $(`admin-${savedPage}`) ? savedPage : "dashboard");
+
+    // Fetch reservations early so that page opens instantly.
+    adminAPI("adminGetReservations", { adminId: currentAdmin.adminId }, { silent: true }).catch(() => {});
 }
 
 
@@ -322,6 +374,60 @@ async function adminLogin(event) {
 
             if (window.lucide) lucide.createIcons();
         }
+    }
+}
+
+
+/* =========================================================
+   6B. CREATE ACCOUNT ON THE LOGIN PAGE
+========================================================= */
+
+function showAuthMode(mode) {
+
+    const signup = mode === "signup";
+
+    $("adminLoginForm")?.classList.toggle("hidden", signup);
+    $("adminSignupForm")?.classList.toggle("hidden", !signup);
+
+    setText("authSwitchText", signup ? "Already have an account?" : "Need an administrator account?");
+    setText("authSwitchLink", signup ? "Back to Login" : "Create Account");
+}
+
+async function adminSignup(event) {
+
+    event.preventDefault();
+
+    if ($("signupPassword").value !== $("signupConfirm").value) {
+        showAdminToast("The passwords do not match.", "error");
+        return;
+    }
+
+    const button = $("adminSignupBtn");
+
+    if (button) { button.disabled = true; }
+
+    try {
+
+        const email = getValue("signupEmail");
+
+        const result = await adminAPI("adminRegister", {
+            firstName: getValue("signupFirstName"),
+            lastName: getValue("signupLastName"),
+            email,
+            password: $("signupPassword").value,
+            signupCode: $("signupCode").value
+        });
+
+        $("adminSignupForm").reset();
+        showAuthMode("login");
+        if ($("adminEmail")) $("adminEmail").value = email;
+
+        showAdminToast(result.message || "Account created. You can now log in.");
+
+    } catch (error) {
+        console.error(error);
+    } finally {
+        if (button) button.disabled = false;
     }
 }
 
@@ -413,6 +519,8 @@ function showAdminPage(pageName) {
         venues: "Manage Venues",
         users: "User Accounts",
         reservations: "Reservations",
+        completed: "Completed Events",
+        messages: "Messages",
         calendar: "Reservation Calendar",
         notifications: "Notifications",
         reports: "Reports",
@@ -440,6 +548,17 @@ function showAdminPage(pageName) {
             loadAdminReservations();
             break;
 
+        case "completed":
+            loadAdminReservations();
+            break;
+
+        case "messages":
+            adminConvSignature = "";
+            adminChatSignature = "";
+            loadAdminConversations().catch(() => {});
+            if (activeChatUserId) loadAdminThread().catch(() => {});
+            break;
+
         case "calendar":
             loadAdminCalendar();
             break;
@@ -453,6 +572,7 @@ function showAdminPage(pageName) {
 
         case "settings":
             updateAdminInformation();
+            loadPortalStatus();
             break;
     }
 }
@@ -472,10 +592,19 @@ function closeAdminSidebar() {
 
 async function loadAdminDashboard() {
 
+    const last = cached("getAdminDashboard");
+    if (last) showDashboardData(last);
+
     try {
-        const result = await adminAPI("getAdminDashboard", {
+        showDashboardData(await adminAPI("getAdminDashboard", {
             adminId: currentAdmin.adminId
-        });
+        }));
+    } catch (error) {
+        console.error(error);
+    }
+}
+
+function showDashboardData(result) {
 
         const stats = result.stats || {};
 
@@ -503,10 +632,6 @@ async function loadAdminDashboard() {
 
         adminUnreadCount = Number(result.unreadNotifications) || 0;
         applyAdminUnreadBadge();
-
-    } catch (error) {
-        console.error(error);
-    }
 }
 
 function renderDashboardPending(items) {
@@ -526,7 +651,7 @@ function renderDashboardPending(items) {
     }
 
     tbody.innerHTML = items.map(item => `
-        <tr>
+        <tr class="clickable-row" data-open-reservation="${escapeHTML(item.reservationId)}" tabindex="0">
             <td>${escapeHTML(item.reservationId)}</td>
             <td>${escapeHTML(item.requesterName)}</td>
             <td>${escapeHTML(item.eventName)}</td>
@@ -570,7 +695,8 @@ function renderRecentActivities(items) {
         return;
     }
 
-    tbody.innerHTML = items.map(item => `
+    // The dashboard shows only the latest 5; "See all" opens the full log.
+    tbody.innerHTML = items.slice(0, 5).map(item => `
         <tr>
             <td>${escapeHTML(item.activity)}</td>
             <td>${escapeHTML(item.userName)}</td>
@@ -582,13 +708,82 @@ function renderRecentActivities(items) {
 
 
 /* =========================================================
+   10B. ACTIVITY LOG ("See all")
+========================================================= */
+
+let activityLog = [];
+
+async function openActivityLog() {
+
+    showElement($("activityModal"));
+
+    $("activityLogBody").innerHTML = `<tr><td colspan="4">Loading...</td></tr>`;
+
+    try {
+
+        const result = await adminAPI("adminGetActivities", {
+            adminId: currentAdmin.adminId
+        });
+
+        activityLog = result.activities || [];
+
+        // One option per kind of activity.
+        const types = [...new Set(activityLog.map(item => item.activity).filter(Boolean))].sort();
+        const select = $("activityTypeFilter");
+
+        select.innerHTML = `<option value="">All activities</option>` +
+            types.map(type => `<option value="${escapeHTML(type)}">${escapeHTML(type)}</option>`).join("");
+
+        renderActivityLog();
+
+    } catch (error) {
+        console.error(error);
+        $("activityLogBody").innerHTML = `<tr><td colspan="4">Could not load the activity log.</td></tr>`;
+    }
+
+}
+
+function renderActivityLog() {
+
+    const search = getValue("activitySearch").toLowerCase();
+    const type = getValue("activityTypeFilter");
+
+    const items = activityLog.filter(item =>
+        (!type || item.activity === type) &&
+        `${item.activity} ${item.userName} ${item.details}`.toLowerCase().includes(search)
+    );
+
+    setText(
+        "activityCount",
+        `${items.length} of ${activityLog.length} activities, newest first.`
+    );
+
+    $("activityLogBody").innerHTML = items.length
+        ? items.map(item => `
+            <tr>
+                <td>${escapeHTML(item.activity)}</td>
+                <td>${escapeHTML(item.userName)}</td>
+                <td>${escapeHTML(item.createdAt)}</td>
+                <td>${escapeHTML(item.details)}</td>
+            </tr>
+        `).join("")
+        : `<tr><td colspan="4">No activities found.</td></tr>`;
+
+}
+
+function closeActivityLog() {
+    hideElement($("activityModal"));
+}
+
+
+/* =========================================================
    11. VENUE MANAGEMENT
 ========================================================= */
 
 async function loadAdminVenues() {
 
     // Show the venues we already have instantly, then refresh.
-    if (adminVenues.length) renderAdminVenues(adminVenues);
+    if (adminVenues.length) filterAdminVenues();
 
     try {
         const result = await adminAPI("adminGetVenues", {
@@ -597,7 +792,7 @@ async function loadAdminVenues() {
 
         adminVenues = result.venues || [];
 
-        renderAdminVenues(adminVenues);
+        filterAdminVenues();
         updateReservationVenueFilter();
 
     } catch (error) {
@@ -853,6 +1048,18 @@ async function saveVenue(event) {
         return;
     }
 
+    const normalizeName = s => String(s || "").trim().replace(/\s+/g, " ").toLowerCase();
+
+    const duplicate = adminVenues.find(item =>
+        String(item.venueId) !== String(venueId || "") &&
+        normalizeName(item.venueName) === normalizeName(venue.venueName)
+    );
+
+    if (duplicate) {
+        showAdminToast("A venue named \"" + duplicate.venueName + "\" already exists.", "error");
+        return;
+    }
+
     const saveBtn = $("saveVenueBtn");
     const saveLabel = saveBtn ? saveBtn.textContent : "";
 
@@ -926,7 +1133,7 @@ function editVenue(venueId) {
 async function deleteVenue(venueId) {
 
     if (!(await uiConfirm(
-        "Venues with existing reservations should be made unavailable instead.",
+        "This will permanently remove the venue. Venues with upcoming reservations cannot be deleted.",
         { title: "Delete this venue?", confirmText: "Delete", danger: true }
     ))) return;
 
@@ -954,6 +1161,12 @@ async function deleteVenue(venueId) {
 
 async function loadAdminUsers() {
 
+    const last = cached("adminGetUsers");
+    if (last) {
+        adminUsers = last.users || [];
+        filterAdminUsers();
+    }
+
     try {
 
         const result = await adminAPI("adminGetUsers", {
@@ -962,7 +1175,7 @@ async function loadAdminUsers() {
 
         adminUsers = result.users || [];
 
-        renderAdminUsers(adminUsers);
+        filterAdminUsers();
 
     } catch (error) {
         console.error(error);
@@ -1004,17 +1217,12 @@ function renderAdminUsers(items) {
 
             <td>
                 <span class="status-badge ${statusClass(user.status)}">
-                    ${escapeHTML(user.status)}
+                    ${escapeHTML(statusLabel(user.status))}
                 </span>
             </td>
 
             <td>
-                <button
-                    class="small-btn"
-                    onclick="toggleUserStatus('${escapeHTML(user.userId)}')"
-                >
-                    ${normalizeStatus(user.status) === "active" ? "Deactivate" : "Activate"}
-                </button>
+                ${userActionButtons(user)}
             </td>
 
         </tr>
@@ -1057,7 +1265,30 @@ function filterAdminUsers() {
     renderAdminUsers(filtered);
 }
 
-async function toggleUserStatus(userId) {
+function userActionButtons(user) {
+
+    const id = escapeHTML(user.userId);
+    const status = normalizeStatus(user.status);
+
+    if (status === "pending") {
+        return `
+            <button class="small-btn" onclick="setUserStatus('${id}', 'Active')">Approve</button>
+            <button class="small-btn danger" onclick="setUserStatus('${id}', 'Rejected')">Disapprove</button>
+        `;
+    }
+
+    if (status === "active") {
+        return `<button class="small-btn" onclick="setUserStatus('${id}', 'Inactive')">Deactivate</button>`;
+    }
+
+    if (status === "rejected") {
+        return `<button class="small-btn" onclick="setUserStatus('${id}', 'Active')">Approve</button>`;
+    }
+
+    return `<button class="small-btn" onclick="setUserStatus('${id}', 'Active')">Activate</button>`;
+}
+
+async function setUserStatus(userId, newStatus) {
 
     const user = adminUsers.find(
         item => String(item.userId) === String(userId)
@@ -1065,12 +1296,25 @@ async function toggleUserStatus(userId) {
 
     if (!user) return;
 
-    const newStatus =
-        normalizeStatus(user.status) === "active"
-            ? "Inactive"
-            : "Active";
+    const wasPending = normalizeStatus(user.status) === "pending";
 
-    if (!(await uiConfirm(`This user's status will be changed to ${newStatus}.`, { title: "Change account status?", confirmText: "Yes, change", danger: newStatus === "Inactive" }))) {
+    const title =
+        newStatus === "Active" && wasPending ? "Approve this account?"
+        : newStatus === "Rejected" ? "Disapprove this account?"
+        : "Change account status?";
+
+    const text =
+        newStatus === "Active" && wasPending
+            ? "Once approved, this user can log in to the portal."
+        : newStatus === "Rejected"
+            ? "This user will not be able to log in."
+            : `This user's status will be changed to ${newStatus}.`;
+
+    if (!(await uiConfirm(text, {
+        title,
+        confirmText: newStatus === "Rejected" ? "Disapprove" : "Yes, continue",
+        danger: newStatus !== "Active"
+    }))) {
         return;
     }
 
@@ -1091,12 +1335,27 @@ async function toggleUserStatus(userId) {
     }
 }
 
+// Kept so any old inline handler still works.
+function toggleUserStatus(userId) {
+    const user = adminUsers.find(item => String(item.userId) === String(userId));
+    if (!user) return;
+    setUserStatus(userId, normalizeStatus(user.status) === "active" ? "Inactive" : "Active");
+}
+
 
 /* =========================================================
    16. RESERVATION MANAGEMENT
 ========================================================= */
 
 async function loadAdminReservations() {
+
+    const last = cached("adminGetReservations");
+    if (last) {
+        adminReservations = last.reservations || [];
+        updateReservationVenueFilter();
+        filterAdminReservations();
+        renderAdminCompleted();
+    }
 
     try {
 
@@ -1106,9 +1365,13 @@ async function loadAdminReservations() {
 
         adminReservations = result.reservations || [];
 
-        renderAdminReservations(adminReservations);
-
+        // Fill the venue dropdown first, then show the list with the
+        // saved search / status / venue filters applied.
         updateReservationVenueFilter();
+
+        filterAdminReservations();
+
+        renderAdminCompleted();
 
         const pending = adminReservations.filter(
             item => normalizeStatus(item.status) === "pending"
@@ -1125,6 +1388,95 @@ async function loadAdminReservations() {
     } catch (error) {
         console.error(error);
     }
+}
+
+// An approved reservation whose end time has passed counts as Completed.
+function isCompleted(item) {
+
+    if (normalizeStatus(item.status) !== "approved") return false;
+
+    const date = String(item.eventDate).substring(0, 10);
+    const now = new Date();
+
+    const today = [
+        now.getFullYear(),
+        String(now.getMonth() + 1).padStart(2, "0"),
+        String(now.getDate()).padStart(2, "0")
+    ].join("-");
+
+    if (date < today) return true;
+
+    const hhmm =
+        String(now.getHours()).padStart(2, "0") + ":" +
+        String(now.getMinutes()).padStart(2, "0");
+
+    return date === today && !!item.endTime && String(item.endTime) <= hhmm;
+}
+
+function displayReservationStatus(item) {
+    return isCompleted(item) ? "Completed" : item.status;
+}
+
+function renderAdminCompleted() {
+
+    const tbody = $("adminCompletedTable");
+
+    if (!tbody) return;
+
+    const search = getValue("completedSearch").toLowerCase();
+    const venue = getValue("completedVenueFilter").toLowerCase();
+
+    // Venue filter options
+    const select = $("completedVenueFilter");
+    if (select) {
+        const current = select.value ||
+            (window.getSavedFilter && window.getSavedFilter("completedVenueFilter")) || "";
+        const names = [...new Set(
+            adminReservations.filter(isCompleted).map(item => item.venueName).filter(Boolean)
+        )].sort();
+        select.innerHTML = `<option value="">All Venues</option>` +
+            names.map(name => `<option value="${escapeHTML(name)}">${escapeHTML(name)}</option>`).join("");
+        select.value = names.includes(current) ? current : "";
+    }
+
+    const items = adminReservations
+        .filter(item => isCompleted(item))
+        .filter(item =>
+            [item.reservationId, item.requesterName, item.eventName, item.venueName]
+                .join(" ").toLowerCase().includes(search) &&
+            (!getValue("completedVenueFilter") || String(item.venueName).toLowerCase() === getValue("completedVenueFilter").toLowerCase())
+        )
+        .sort((a, b) => String(b.eventDate).localeCompare(String(a.eventDate)));
+
+    if (!items.length) {
+        tbody.innerHTML = `
+            <tr>
+                <td colspan="9">No completed events found.</td>
+            </tr>
+        `;
+        return;
+    }
+
+    tbody.innerHTML = items.map(item => `
+        <tr class="clickable-row" data-open-reservation="${escapeHTML(item.reservationId)}" tabindex="0">
+            <td>${escapeHTML(item.reservationId)}</td>
+            <td>${escapeHTML(item.requesterName)}</td>
+            <td>${escapeHTML(item.eventName)}</td>
+            <td>${escapeHTML(item.venueName)}</td>
+            <td>${formatDate(item.eventDate)}</td>
+            <td>${formatTime(item.startTime)} - ${formatTime(item.endTime)}</td>
+            <td>${escapeHTML(item.expectedAttendees)}</td>
+            <td><span class="status-badge status-completed">Completed</span></td>
+            <td>
+                <button
+                    class="small-btn"
+                    onclick="openReservationDetails('${escapeHTML(item.reservationId)}')"
+                >
+                    View
+                </button>
+            </td>
+        </tr>
+    `).join("");
 }
 
 function renderAdminReservations(items) {
@@ -1144,7 +1496,7 @@ function renderAdminReservations(items) {
     }
 
     tbody.innerHTML = items.map(item => `
-        <tr>
+        <tr class="clickable-row ${normalizeStatus(item.status) === "pending" ? "row-pending" : ""}" data-open-reservation="${escapeHTML(item.reservationId)}" tabindex="0">
 
             <td>${escapeHTML(item.reservationId)}</td>
 
@@ -1167,23 +1519,33 @@ function renderAdminReservations(items) {
             <td>${escapeHTML(item.expectedAttendees)}</td>
 
             <td>
-                <span class="status-badge ${statusClass(item.status)}">
-                    ${escapeHTML(item.status)}
+                <span class="status-badge ${statusClass(displayReservationStatus(item))}">
+                    ${escapeHTML(statusLabel(displayReservationStatus(item)))}
                 </span>
                 ${String(item.cancellationStatus).toLowerCase() === "pending" ? "<br><small>Cancellation requested</small>" : ""}
+                ${Number(item.queueTotal) > 1 ? `<br><small class="queue-note${Number(item.queuePosition) === 1 ? " first" : ""}">Queue #${Number(item.queuePosition)} of ${Number(item.queueTotal)} for this time</small>` : ""}
             </td>
 
-            <td>
-                <button
-                    class="small-btn"
-                    onclick="openReservationDetails('${escapeHTML(item.reservationId)}')"
-                >
-                    View
-                </button>
+            <td class="row-actions">
+                ${reservationRowButtons(item)}
             </td>
 
         </tr>
     `).join("");
+
+    if (window.lucide) lucide.createIcons();
+}
+
+// Button in the Action column. Approving and disapproving are done
+// inside the details window.
+function reservationRowButtons(item) {
+
+    const id = escapeHTML(item.reservationId);
+    const cancelRequest = String(item.cancellationStatus).toLowerCase() === "pending";
+
+    return cancelRequest
+        ? `<button class="row-btn review" type="button" onclick="openReservationDetails('${id}')"><i data-lucide="alert-circle"></i> Review cancellation</button>`
+        : `<button class="row-btn view" type="button" title="View details" onclick="openReservationDetails('${id}')"><i data-lucide="eye"></i> View</button>`;
 }
 
 function filterAdminReservations() {
@@ -1205,7 +1567,9 @@ function filterAdminReservations() {
 
         const matchesStatus =
             !status ||
-            normalizeStatus(item.status) === status;
+            (status === "completed"
+                ? isCompleted(item)
+                : (normalizeStatus(item.status) === status && !isCompleted(item)));
 
         const matchesVenue =
             !venue ||
@@ -1223,7 +1587,8 @@ function updateReservationVenueFilter() {
 
     if (!select) return;
 
-    const currentValue = select.value;
+    const currentValue = select.value ||
+        (window.getSavedFilter && window.getSavedFilter("reservationVenueFilter")) || "";
 
     const venueNames = [
         ...new Set(
@@ -1284,7 +1649,7 @@ function openReservationDetails(reservationId) {
 
     setText("detailAttendees", item.expectedAttendees);
     setText("detailPurpose", item.purpose || "-");
-    setText("detailStatus", item.status);
+    setText("detailStatus", statusLabel(displayReservationStatus(item)));
 
     setInput("adminRemarks", item.adminRemarks || "");
 
@@ -1302,7 +1667,7 @@ function openReservationDetails(reservationId) {
     if (cancelBox) cancelBox.classList.toggle("hidden", !item.cancellationStatus);
     setText("detailCancellation",
         item.cancellationStatus
-            ? `${item.cancellationStatus}: ${item.cancellationReason || "-"}`
+            ? `${statusLabel(item.cancellationStatus)}: ${item.cancellationReason || "-"}`
             : "");
     ["approveCancellationBtn", "rejectCancellationBtn"].forEach(id => {
         const b = $(id);
@@ -1311,6 +1676,10 @@ function openReservationDetails(reservationId) {
     [approveButton, rejectButton].forEach(b => {
         if (b) b.classList.toggle("hidden", cancelPending);
     });
+
+    // Admin can cancel a pending or approved reservation directly.
+    const cancellable = ["pending", "approved"].includes(normalizeStatus(item.status)) && !cancelPending && !isCompleted(item);
+    $("cancelReservationBtn")?.classList.toggle("hidden", !cancellable);
 
     showElement($("reservationModal"));
 }
@@ -1336,7 +1705,13 @@ async function approveReservation() {
         return;
     }
 
-    if (!(await uiConfirm("The requester will be notified right away.", { title: "Approve this reservation?", confirmText: "Approve" }))) return;
+    const ahead = Math.max(0, Number(selectedReservation.queuePosition || 1) - 1);
+
+    const confirmText = ahead > 0
+        ? `${ahead} earlier request(s) for this venue and time are ahead in the queue. Approve this one anyway? The other requests for this time will be disapproved.`
+        : "The requester will be notified right away. Other pending requests for the same time will be disapproved.";
+
+    if (!(await uiConfirm(confirmText, { title: "Approve this reservation?", confirmText: "Approve" }))) return;
 
     try {
 
@@ -1361,6 +1736,49 @@ async function approveReservation() {
 
 
 /* =========================================================
+   18B. ADMIN CANCELS A RESERVATION
+========================================================= */
+
+async function cancelReservationByAdmin() {
+
+    if (!selectedReservation) return;
+
+    if (!["pending", "approved"].includes(normalizeStatus(selectedReservation.status))) {
+        showAdminToast("Only pending or approved reservations can be cancelled.", "error");
+        return;
+    }
+
+    const remarks = getValue("adminRemarks");
+
+    if (!remarks) {
+        showAdminToast("Please enter the reason for cancelling in Admin Remarks.", "error");
+        $("adminRemarks")?.focus();
+        return;
+    }
+
+    if (!(await uiConfirm("The requester will be notified with your reason.", { title: "Cancel this reservation?", confirmText: "Cancel Reservation", danger: true }))) return;
+
+    try {
+
+        const result = await adminAPI("adminCancelReservation", {
+            adminId: currentAdmin.adminId,
+            reservationId: selectedReservation.reservationId,
+            adminRemarks: remarks
+        });
+
+        closeReservationDetails();
+
+        showAdminToast(result.message || "Reservation cancelled.");
+
+        await refreshAdminData();
+
+    } catch (error) {
+        console.error(error);
+    }
+}
+
+
+/* =========================================================
    19. REJECT RESERVATION
 ========================================================= */
 
@@ -1369,7 +1787,7 @@ async function rejectReservation() {
     if (!selectedReservation) return;
 
     if (normalizeStatus(selectedReservation.status) !== "pending") {
-        showAdminToast("Only pending reservations can be rejected.", "error");
+        showAdminToast("Only pending reservations can be disapproved.", "error");
         return;
     }
 
@@ -1377,14 +1795,14 @@ async function rejectReservation() {
 
     if (!remarks) {
         showAdminToast(
-            "Please enter a reason for rejecting the reservation.",
+            "Please enter a reason for disapproving the reservation.",
             "error"
         );
         $("adminRemarks")?.focus();
         return;
     }
 
-    if (!(await uiConfirm("The requester will be notified with your reason.", { title: "Reject this reservation?", confirmText: "Reject", danger: true }))) return;
+    if (!(await uiConfirm("The requester will be notified with your reason.", { title: "Disapprove this reservation?", confirmText: "Disapprove", danger: true }))) return;
 
     try {
 
@@ -1397,7 +1815,7 @@ async function rejectReservation() {
         closeReservationDetails();
 
         showAdminToast(
-            result.message || "Reservation rejected."
+            result.message || "Reservation disapproved."
         );
 
         await refreshAdminData();
@@ -1479,11 +1897,77 @@ async function loadAdminCalendar() {
     }
 }
 
+/* ---------- ongoing schedule ---------- */
+
+function nowHHMM() {
+    const n = new Date();
+    return String(n.getHours()).padStart(2, "0") + ":" + String(n.getMinutes()).padStart(2, "0");
+}
+
+// Approved event that is happening right now.
+function isOngoing(item) {
+    const t = nowHHMM();
+    return normalizeStatus(item.status) === "approved" &&
+        String(item.eventDate).slice(0, 10) === localDateString() &&
+        String(item.startTime) <= t && t < String(item.endTime);
+}
+
+// Class used for the calendar color: approved becomes reserved/completed.
+function calendarPhase(item) {
+    if (isCompleted(item)) return "completed";
+    return normalizeStatus(item.status);
+}
+
+function calendarStatusLabel(item) {
+    if (isCompleted(item)) return "Completed";
+    if (normalizeStatus(item.status) === "approved") return "Reserved";
+    return statusLabel(item.status);
+}
+
+function renderAdminTodayPanel() {
+
+    const panel = $("adminTodayPanel");
+
+    if (!panel) return;
+
+    const t = nowHHMM();
+    const today = localDateString();
+
+    const items = adminReservations
+        .filter(item =>
+            normalizeStatus(item.status) === "approved" &&
+            String(item.eventDate).slice(0, 10) === today
+        )
+        .sort((a, b) => String(a.startTime).localeCompare(String(b.startTime)));
+
+    const phase = item => isOngoing(item) ? "ongoing" : (String(item.endTime) <= t ? "done" : "upcoming");
+    const labels = { ongoing: "Ongoing now", upcoming: "Upcoming", done: "Finished" };
+    const ongoingCount = items.filter(isOngoing).length;
+
+    panel.innerHTML = `
+        <div class="today-head">
+            <h3>Today's Schedule</h3>
+            <span class="today-sub">${escapeHTML(formatDate(today))} &middot; ${ongoingCount ? ongoingCount + " ongoing now" : "nothing ongoing right now"}</span>
+        </div>
+        ${items.length ? `<div class="today-list">${items.map(item => `
+            <div class="today-item ${phase(item)}" data-calendar-event="${escapeHTML(item.reservationId)}" role="button" tabindex="0">
+                <span class="today-time">${escapeHTML(formatTime(item.startTime))} - ${escapeHTML(formatTime(item.endTime))}</span>
+                <span class="today-info"><strong>${escapeHTML(item.eventName)}</strong><small>${escapeHTML(item.venueName)} &middot; ${escapeHTML(item.requesterName)}</small></span>
+                <span class="today-badge ${phase(item)}">${labels[phase(item)]}</span>
+            </div>`).join("")}</div>`
+        : `<p class="today-empty">No approved events are scheduled for today.</p>`}
+    `;
+}
+
 function renderAdminCalendar() {
 
     const container = $("adminCalendarGrid");
 
     if (!container) return;
+
+    renderAdminTodayPanel();
+
+    const statusFilter = getValue("calendarStatusFilter");
 
     const year = calendarDate.getFullYear();
     const month = calendarDate.getMonth();
@@ -1520,7 +2004,13 @@ function renderAdminCalendar() {
         const dayReservations = adminReservations
             .filter(item =>
                 String(item.eventDate).slice(0, 10) === dateString &&
-                ["approved", "pending"].includes(normalizeStatus(item.status))
+                ["approved", "pending", "cancelled", "rejected"].includes(normalizeStatus(item.status)) &&
+                (
+                    !statusFilter ||
+                    (statusFilter === "reserved"
+                        ? calendarPhase(item) === "approved"
+                        : calendarPhase(item) === statusFilter)
+                )
             )
             .sort((a, b) => String(a.startTime).localeCompare(String(b.startTime)));
 
@@ -1531,10 +2021,10 @@ function renderAdminCalendar() {
                 <span>${day}</span>
 
                 ${dayReservations.map(item => `
-                    <div class="calendar-event ${normalizeStatus(item.status)}"
+                    <div class="calendar-event ${calendarPhase(item)}${isOngoing(item) ? " ongoing" : ""}"
                          data-calendar-event="${escapeHTML(item.reservationId)}"
                          role="button" tabindex="0"
-                         title="${escapeHTML(item.eventName)} | ${escapeHTML(item.venueName)} | ${escapeHTML(formatTime(item.startTime))} - ${escapeHTML(formatTime(item.endTime))} | ${escapeHTML(item.status)}">
+                         title="${escapeHTML(item.eventName)} | ${escapeHTML(item.venueName)} | ${escapeHTML(formatTime(item.startTime))} - ${escapeHTML(formatTime(item.endTime))} | ${escapeHTML(calendarStatusLabel(item))}">
                         <span class="ev-time">${escapeHTML(formatTime(item.startTime))} - ${escapeHTML(formatTime(item.endTime))}</span>
                         <span class="ev-title">${escapeHTML(item.eventName)}</span>
                         <span class="ev-venue">${escapeHTML(item.venueName)}</span>
@@ -1613,6 +2103,50 @@ function setAdminNotificationView(view) {
     renderAdminNotifications(adminNotifications);
 }
 
+/* ---------- notification look (type icon, time, day groups) ---------- */
+
+function notifKind(title) {
+  const t = String(title || "").toLowerCase();
+  if (/disapprov|reject/.test(t)) return { cls: "bad", icon: "x-circle" };
+  if (/approved|verified|reopened/.test(t)) return { cls: "good", icon: "check-circle" };
+  if (/cancel/.test(t)) return { cls: "muted", icon: "ban" };
+  if (/request|awaiting|waiting|queue|new /.test(t)) return { cls: "warn", icon: "clock" };
+  if (/message|reply/.test(t)) return { cls: "info", icon: "message-circle" };
+  if (/account|status|portal/.test(t)) return { cls: "info", icon: "shield-check" };
+  return { cls: "info", icon: "bell" };
+}
+
+// { label: "5 min ago" | "2:30 PM" | "Dec 10, 2:30 PM", day: "yyyy-mm-dd" }
+function notifWhen(createdAt) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(String(createdAt || ""));
+  if (!m) return { label: String(createdAt || ""), day: "" };
+
+  const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+  const minutes = Math.floor((Date.now() - d.getTime()) / 60000);
+  const time = d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  const day = m[1] + "-" + m[2] + "-" + m[3];
+  const sameDay = d.toDateString() === new Date().toDateString();
+
+  let label;
+  if (minutes < 1) label = "Just now";
+  else if (minutes < 60) label = minutes + " min ago";
+  else if (sameDay) label = time;
+  else label = d.toLocaleDateString("en-US", { month: "short", day: "numeric" }) + ", " + time;
+
+  return { label, day };
+}
+
+function notifDayLabel(day) {
+  if (!day) return "Earlier";
+  const now = new Date();
+  const pad = n => String(n).padStart(2, "0");
+  const key = dt => dt.getFullYear() + "-" + pad(dt.getMonth() + 1) + "-" + pad(dt.getDate());
+  const yesterday = new Date(now.getTime() - 86400000);
+  if (day === key(now)) return "Today";
+  if (day === key(yesterday)) return "Yesterday";
+  return formatDate(day);
+}
+
 function renderAdminNotifications(allItems) {
 
     const container = $("adminNotificationsList");
@@ -1620,77 +2154,82 @@ function renderAdminNotifications(allItems) {
     if (!container) return;
 
     const archivedView = adminNotificationView === "archived";
+    const unreadOnly = (window.notifFilter || "all") === "unread";
 
-    const items = allItems.filter(
-        item => !!item.isArchived === archivedView
-    );
+    const all = allItems.filter(item => !!item.isArchived === archivedView);
+    const items = unreadOnly ? all.filter(item => !item.isRead) : all;
+    const unreadCount = all.filter(item => !item.isRead).length;
 
     if (!items.length) {
         container.innerHTML = `
-            <p class="empty-state">${archivedView
-                ? "No archived notifications."
-                : "No notifications available."}</p>
+            <div class="empty-state notif-empty">
+                <span class="notif-empty-icon"><i data-lucide="${archivedView ? "archive" : "bell-off"}"></i></span>
+                <strong>${archivedView ? "No archived notifications" : unreadOnly ? "You are all caught up" : "No notifications yet"}</strong>
+                <p>${archivedView ? "Notifications you archive are kept here." : unreadOnly ? "There is nothing unread right now." : "New requests and updates will show up here."}</p>
+            </div>
         `;
+
+        if (window.lucide) lucide.createIcons();
 
         return;
     }
 
-    container.innerHTML = items.map(item => {
+    let html = `<div class="notif-summary">${unreadCount ? `<strong>${unreadCount} unread</strong> &middot; ` : ""}${all.length} ${archivedView ? "archived" : "total"}</div>`;
+    let day = null;
+
+    items.forEach(item => {
 
         const id = escapeHTML(item.notificationId);
+        const kind = notifKind(item.title);
+        const when = notifWhen(item.createdAt);
 
-        return `
-        <article class="admin-notification ${item.isRead ? "" : "unread"}">
+        if (when.day !== day) {
+            day = when.day;
+            html += `<div class="notif-day">${escapeHTML(notifDayLabel(day))}</div>`;
+        }
 
-            <i data-lucide="bell"></i>
+        html += `
+        <article class="notif-card kind-${kind.cls}${item.isRead ? "" : " unread"}">
 
-            <div>
+            <span class="notif-icon"><i data-lucide="${kind.icon}"></i></span>
 
-                <h3>
-                    ${escapeHTML(item.title || "Notification")}
+            <div class="notif-body">
 
-                    ${item.isRead ? "" : `
-                        <span class="new-badge">NEW</span>
-                    `}
-                </h3>
+                <div class="notif-top">
+                    <strong>${escapeHTML(item.title || "Notification")}</strong>
+                    ${item.isRead ? "" : `<span class="notif-dot" title="Unread"></span>`}
+                    <span class="notif-time">${escapeHTML(when.label)}</span>
+                </div>
 
                 <p>${escapeHTML(item.message)}</p>
 
-                <small>${escapeHTML(item.createdAt || "")}</small>
+            </div>
 
-                <div class="notification-actions">
+            <div class="notif-actions">
 
-                    ${item.isRead || archivedView ? "" : `
-                        <button class="small-btn" type="button"
-                            onclick="markAdminNotificationRead('${id}')">
-                            Mark as Read
-                        </button>
-                    `}
+                ${item.isRead || archivedView ? "" : `
+                    <button class="notif-btn" type="button" title="Mark as read" aria-label="Mark as read"
+                        onclick="markAdminNotificationRead('${id}')"><i data-lucide="check"></i></button>
+                `}
 
-                    ${archivedView ? `
-                        <button class="small-btn" type="button"
-                            onclick="archiveAdminNotification('${id}', false)">
-                            Restore
-                        </button>
-                    ` : `
-                        <button class="small-btn" type="button"
-                            onclick="archiveAdminNotification('${id}', true)">
-                            Archive
-                        </button>
-                    `}
+                ${archivedView ? `
+                    <button class="notif-btn" type="button" title="Restore" aria-label="Restore"
+                        onclick="archiveAdminNotification('${id}', false)"><i data-lucide="rotate-ccw"></i></button>
+                ` : `
+                    <button class="notif-btn" type="button" title="Archive" aria-label="Archive"
+                        onclick="archiveAdminNotification('${id}', true)"><i data-lucide="archive"></i></button>
+                `}
 
-                    <button class="small-btn danger" type="button"
-                        onclick="deleteAdminNotification('${id}')">
-                        Delete
-                    </button>
-
-                </div>
+                <button class="notif-btn danger" type="button" title="Delete" aria-label="Delete"
+                    onclick="deleteAdminNotification('${id}')"><i data-lucide="trash-2"></i></button>
 
             </div>
 
         </article>
-    `;
-    }).join("");
+        `;
+    });
+
+    container.innerHTML = html;
 
     if (window.lucide) lucide.createIcons();
 }
@@ -1821,6 +2360,9 @@ async function markAllAdminNotificationsRead() {
    23. REPORTS
 ========================================================= */
 
+// Data of the report currently shown (used by Save as PDF).
+let lastReport = null;
+
 async function generateAdminReport() {
 
     const startDate = getValue("reportStartDate");
@@ -1839,20 +2381,64 @@ async function generateAdminReport() {
             endDate
         });
 
-        const report = result.report || {};
+        const rows = result.reservations || [];
 
-        setText("reportTotalReservations", report.totalReservations ?? 0);
-        setText("reportApproved", report.approved ?? 0);
-        setText("reportRejected", report.rejected ?? 0);
-        setText("reportAttendees", report.totalAttendees ?? 0);
+        // Reserved = approved and still upcoming. Completed = approved and finished.
+        const reserved = rows.filter(item => normalizeStatus(item.status) === "approved" && !isCompleted(item));
+        const completed = rows.filter(isCompleted);
 
-        renderReportTable(result.reservations || []);
+        const people = list => list.reduce((total, item) => total + Number(item.expectedAttendees || 0), 0);
+
+        const report = {
+            totalReservations: rows.length,
+            reserved: reserved.length,
+            completed: completed.length,
+            rejected: rows.filter(item => normalizeStatus(item.status) === "rejected").length,
+            reservedAttendees: people(reserved),
+            completedAttendees: people(completed),
+            totalAttendees: people(reserved) + people(completed)
+        };
+
+        setText("reportTotalReservations", report.totalReservations);
+        setText("reportReserved", report.reserved);
+        setText("reportCompleted", report.completed);
+        setText("reportRejected", report.rejected);
+        setText("reportAttendees", report.totalAttendees);
+
+        renderReportTable(rows);
+
+        lastReport = {
+            summary: report,
+            rows,
+            startDate,
+            endDate
+        };
 
         showAdminToast("Report generated successfully.");
 
     } catch (error) {
         console.error(error);
     }
+}
+
+// Splits report rows into separate groups.
+function groupReportRows(items) {
+
+    return [
+        {
+            title: "Reserved (Upcoming)",
+            rows: items.filter(item => normalizeStatus(item.status) === "approved" && !isCompleted(item))
+        },
+        {
+            title: "Completed Events",
+            rows: items.filter(isCompleted)
+        },
+        {
+            title: "Pending, Disapproved and Cancelled",
+            rows: items.filter(item => ["pending", "rejected", "cancelled"].includes(normalizeStatus(item.status)))
+        }
+    ].filter(group => group.rows.length);
+
 }
 
 function renderReportTable(items) {
@@ -1871,94 +2457,570 @@ function renderReportTable(items) {
         return;
     }
 
-    tbody.innerHTML = items.map(item => `
+    tbody.innerHTML = groupReportRows(items).map(group => `
+        <tr class="report-group">
+            <td colspan="7">${escapeHTML(group.title)} (${group.rows.length})</td>
+        </tr>
+        ${group.rows.map(item => `
         <tr>
-
             <td>${escapeHTML(item.reservationId)}</td>
-
             <td>${escapeHTML(item.eventName)}</td>
-
             <td>${escapeHTML(item.requesterName)}</td>
-
             <td>${escapeHTML(item.venueName)}</td>
-
             <td>${formatDate(item.eventDate)}</td>
-
             <td>${escapeHTML(item.expectedAttendees)}</td>
-
             <td>
-                <span class="status-badge ${statusClass(item.status)}">
-                    ${escapeHTML(item.status)}
+                <span class="status-badge ${statusClass(isCompleted(item) ? "Completed" : item.status)}">
+                    ${escapeHTML(isCompleted(item) ? "Completed" : (normalizeStatus(item.status) === "approved" ? "Reserved" : statusLabel(item.status)))}
                 </span>
             </td>
-
-        </tr>
+        </tr>`).join("")}
     `).join("");
 }
 
 
 /* =========================================================
-   24. EXPORT REPORT AS CSV
+   24. SAVE REPORT AS PDF
 ========================================================= */
 
 function exportAdminReport() {
 
-    const tbody = $("reportTableBody");
-
-    if (!tbody || !tbody.querySelector("tr")) {
-        showAdminToast("Generate a report first.", "error");
+    if (!lastReport || !lastReport.rows.length) {
+        showAdminToast("Generate a report with records first.", "error");
         return;
     }
 
-    const rows = [
-        [
-            "Request ID",
-            "Event",
-            "Requester",
-            "Venue",
-            "Date",
-            "Attendees",
-            "Status"
-        ]
-    ];
+    const jsPDF = window.jspdf && window.jspdf.jsPDF;
 
-    adminReservations.forEach(item => {
-        rows.push([
-            item.reservationId,
-            item.eventName,
-            item.requesterName,
-            item.venueName,
-            item.eventDate,
-            item.expectedAttendees,
-            item.status
-        ]);
+    if (!jsPDF) {
+        showAdminToast("The PDF tool could not load. Check your internet connection and refresh the page.", "error");
+        return;
+    }
+
+    const doc = new jsPDF({ orientation: "landscape", unit: "pt", format: "a4" });
+
+    if (typeof doc.autoTable !== "function") {
+        showAdminToast("The PDF table tool could not load. Refresh the page and try again.", "error");
+        return;
+    }
+
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const summary = lastReport.summary || {};
+
+    const range =
+        lastReport.startDate || lastReport.endDate
+            ? `${lastReport.startDate || "Beginning"}  to  ${lastReport.endDate || "Latest"}`
+            : "All dates";
+
+    const generated = new Date().toLocaleString("en-PH", {
+        year: "numeric", month: "long", day: "numeric",
+        hour: "2-digit", minute: "2-digit"
     });
 
-    const csv = rows.map(row =>
-        row.map(value =>
-            `"${String(value ?? "").replace(/"/g, '""')}"`
-        ).join(",")
-    ).join("\n");
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(16);
+    doc.text("University Event Venue Reservation Report", pageWidth / 2, 40, { align: "center" });
 
-    const blob = new Blob(
-        ["\uFEFF" + csv],
-        { type: "text/csv;charset=utf-8;" }
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(10);
+    doc.text(`Event date range: ${range}`, 40, 66);
+    doc.text(`Generated: ${generated}`, 40, 80);
+    doc.text(
+        `Generated by: ${(currentAdmin && currentAdmin.adminName) || "Administrator"}`,
+        40, 94
     );
 
-    const url = URL.createObjectURL(blob);
+    doc.setFont("helvetica", "bold");
+    doc.text(
+        `Total: ${summary.totalReservations ?? 0}     ` +
+        `Reserved: ${summary.reserved ?? 0}     ` +
+        `Completed: ${summary.completed ?? 0}     ` +
+        `Disapproved: ${summary.rejected ?? 0}     ` +
+        `Attendees (reserved + completed): ${summary.totalAttendees ?? 0}`,
+        40, 114
+    );
 
-    const link = document.createElement("a");
+    // Reserved and completed are printed in separate sections.
+    let y = 130;
 
-    link.href = url;
-    link.download = "University_Venue_Reservation_Report.csv";
+    groupReportRows(lastReport.rows).forEach(group => {
 
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+        if (y > doc.internal.pageSize.getHeight() - 120) {
+            doc.addPage();
+            y = 50;
+        }
 
-    URL.revokeObjectURL(url);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(12);
+        doc.text(`${group.title} (${group.rows.length})`, 40, y);
 
-    showAdminToast("Report exported successfully.");
+        const showStatus = group.title.startsWith("Pending");
+
+        doc.autoTable({
+            startY: y + 8,
+            head: [["Request ID", "Event", "Requester", "Venue", "Date", "Time", "Attendees"]
+                .concat(showStatus ? ["Status"] : [])],
+            body: group.rows.map(item => [
+                item.reservationId,
+                item.eventName,
+                item.requesterName,
+                item.venueName,
+                item.eventDate,
+                `${item.startTime || ""} - ${item.endTime || ""}`,
+                item.expectedAttendees
+            ].concat(showStatus ? [statusLabel(item.status)] : [])),
+            styles: { fontSize: 9, cellPadding: 4 },
+            headStyles: { fillColor: [31, 94, 70], textColor: 255 },
+            alternateRowStyles: { fillColor: [244, 247, 245] },
+            didDrawPage: () => {
+                const h = doc.internal.pageSize.getHeight();
+                doc.setFontSize(8);
+                doc.setFont("helvetica", "normal");
+                doc.text(
+                    `Page ${doc.internal.getNumberOfPages()}`,
+                    pageWidth - 40, h - 20, { align: "right" }
+                );
+            }
+        });
+
+        y = doc.lastAutoTable.finalY + 28;
+
+    });
+
+    const stamp = new Date().toISOString().slice(0, 10);
+
+    doc.save(`University_Venue_Reservation_Report_${stamp}.pdf`);
+
+    showAdminToast("Report saved as PDF.");
+}
+
+
+/* =========================================================
+   24B. CREATE ACCOUNT (admin portal)
+========================================================= */
+
+function openAccountModal() {
+    $("accountForm")?.reset();
+    toggleAccountFields();
+    showElement($("accountModal"));
+    $("accountFirstName")?.focus();
+}
+
+function closeAccountModal() {
+    hideElement($("accountModal"));
+}
+
+// Organization / department / contact are only for user accounts.
+function toggleAccountFields() {
+    const isAdmin = getValue("accountType") === "Administrator";
+    $("accountUserFields")?.classList.toggle("hidden", isAdmin);
+}
+
+async function saveAccount(event) {
+
+    event.preventDefault();
+
+    const button = $("saveAccountBtn");
+    const label = button ? button.textContent : "";
+
+    if (button) { button.disabled = true; button.textContent = "Creating..."; }
+
+    try {
+
+        const result = await adminAPI("adminCreateAccount", {
+            adminId: currentAdmin.adminId,
+            accountType: getValue("accountType"),
+            firstName: getValue("accountFirstName"),
+            lastName: getValue("accountLastName"),
+            email: getValue("accountEmail"),
+            password: $("accountPassword").value,
+            organization: getValue("accountOrganization"),
+            department: getValue("accountDepartment"),
+            contactNumber: getValue("accountContact")
+        });
+
+        closeAccountModal();
+
+        showAdminToast(result.message || "Account created.");
+
+        await loadAdminUsers();
+
+    } catch (error) {
+        console.error(error);
+    } finally {
+        if (button) { button.disabled = false; button.textContent = label; }
+    }
+}
+
+
+/* =========================================================
+   24C. MESSAGES (live chat with users)
+========================================================= */
+
+let adminConversations = [];
+let activeChatUserId = "";
+let adminChatSignature = "";
+let adminConvSignature = "";
+let lastAdminUnread = -1;      // -1 = not known yet (no toast on first load)
+let adminChatTick = 0;
+
+function setAdminMessageBadge(count) {
+
+    const badge = $("adminMessageBadge");
+
+    if (!badge) return;
+
+    badge.textContent = count;
+    badge.classList.toggle("hidden", !count);
+
+}
+
+function chatClock(createdAt) {
+    return formatTime(String(createdAt || "").substring(11, 16));
+}
+
+function chatDayLabel(createdAt) {
+
+    const day = String(createdAt || "").substring(0, 10);
+
+    return day === localDateString()
+        ? chatClock(createdAt)
+        : formatDate(day);
+
+}
+
+function initials(name) {
+    return String(name || "?")
+        .split(/\s+/).filter(Boolean).slice(0, 2)
+        .map(part => part[0].toUpperCase()).join("");
+}
+
+function updateAdminUnread(count, onPage) {
+
+    if (!onPage && lastAdminUnread >= 0 && count > lastAdminUnread) {
+        showAdminToast("You have a new message from a user.");
+    }
+
+    lastAdminUnread = count;
+    setAdminMessageBadge(count);
+
+}
+
+async function loadAdminConversations() {
+
+    const result = await adminAPI(
+        "adminGetConversations",
+        { adminId: currentAdmin.adminId },
+        { silent: true }
+    );
+
+    adminConversations = result.conversations || [];
+
+    updateAdminUnread(result.unread || 0, true);
+
+    const signature = JSON.stringify(
+        adminConversations.map(c => [c.userId, c.lastAt, c.unread])
+    ) + getValue("convSearch");
+
+    if (signature !== adminConvSignature) {
+        adminConvSignature = signature;
+        renderConversationList();
+    }
+
+}
+
+function renderConversationList() {
+
+    const list = $("conversationList");
+
+    if (!list) return;
+
+    const search = getValue("convSearch").toLowerCase();
+
+    const items = adminConversations.filter(c =>
+        `${c.name} ${c.lastMessage} ${c.organization}`.toLowerCase().includes(search)
+    );
+
+    if (!items.length) {
+        list.innerHTML = `<p class="conv-empty">${adminConversations.length ? "No matching conversations." : "No messages yet."}</p>`;
+        return;
+    }
+
+    list.innerHTML = items.map(c => `
+        <button type="button" class="conv-item${c.userId === activeChatUserId ? " active" : ""}" data-conv-user="${escapeHTML(c.userId)}">
+            <span class="conv-avatar">${escapeHTML(initials(c.name))}</span>
+            <span class="conv-info">
+                <strong>${escapeHTML(c.name)}</strong>
+                <small>${c.lastSender === "Admin" ? "You: " : ""}${escapeHTML(c.lastMessage)}</small>
+            </span>
+            <span class="conv-side">
+                <small>${escapeHTML(chatDayLabel(c.lastAt))}</small>
+                ${c.unread ? `<span class="conv-unread">${c.unread}</span>` : ""}
+            </span>
+        </button>
+    `).join("");
+
+}
+
+async function openAdminConversation(userId) {
+
+    activeChatUserId = userId;
+    adminChatSignature = "";
+
+    $("adminChatForm")?.classList.remove("hidden");
+
+    renderConversationList();
+
+    await loadAdminThread();
+
+    $("adminChatInput")?.focus();
+
+}
+
+async function loadAdminThread() {
+
+    if (!activeChatUserId) return;
+
+    const result = await adminAPI(
+        "adminGetMessages",
+        { adminId: currentAdmin.adminId, userId: activeChatUserId },
+        { silent: true }
+    );
+
+    renderAdminThread(result.user, result.messages || []);
+
+    // Opening a conversation marks the user's messages as read.
+    if ((result.messages || []).some(m => m.senderType === "User" && !m.seen)) {
+
+        await adminAPI(
+            "adminMarkMessagesRead",
+            { adminId: currentAdmin.adminId, userId: activeChatUserId },
+            { silent: true }
+        );
+
+        adminConvSignature = "";
+        await loadAdminConversations();
+
+    }
+
+}
+
+function renderAdminThread(user, messages) {
+
+    const box = $("adminChatMessages");
+
+    if (!box) return;
+
+    const last = messages[messages.length - 1];
+    const lastOwn = [...messages].reverse().find(m => m.senderType === "Admin");
+    const signature = activeChatUserId + ":" + messages.length + ":" + (last ? last.messageId : "") + ":" + (lastOwn ? lastOwn.seen : "");
+
+    if (signature === adminChatSignature) return;
+
+    adminChatSignature = signature;
+
+    if (user) {
+        $("chatPaneHead").innerHTML = `
+            <strong>${escapeHTML(user.name)}</strong>
+            <small>${escapeHTML([user.position, user.organization, user.contactNumber].filter(Boolean).join(" · "))}</small>
+        `;
+    }
+
+    let html = "";
+    let day = "";
+
+    messages.forEach(m => {
+
+        const d = String(m.createdAt).substring(0, 10);
+
+        if (d !== day) {
+            day = d;
+            html += `<div class="chat-day">${escapeHTML(formatDate(d))}</div>`;
+        }
+
+        const mine = m.senderType === "Admin";
+
+        html += `
+            <div class="chat-row ${mine ? "mine" : "theirs"}">
+                <div class="chat-bubble">
+                    <span class="chat-text">${escapeHTML(m.message)}</span>
+                    <span class="chat-meta">${escapeHTML(chatClock(m.createdAt))}${mine && m === lastOwn && m.seen ? " · Seen" : ""}</span>
+                </div>
+            </div>
+        `;
+
+    });
+
+    box.innerHTML = html || `<p class="chat-empty">No messages in this conversation.</p>`;
+    box.scrollTop = box.scrollHeight;
+
+}
+
+async function sendAdminReply(event) {
+
+    event.preventDefault();
+
+    const input = $("adminChatInput");
+    const text = input.value.trim();
+
+    if (!text || !activeChatUserId) return;
+
+    const button = $("adminChatSendBtn");
+    button.disabled = true;
+
+    try {
+
+        await adminAPI("adminSendMessage", {
+            adminId: currentAdmin.adminId,
+            userId: activeChatUserId,
+            message: text
+        });
+
+        input.value = "";
+        input.style.height = "";
+
+        await loadAdminThread();
+
+        adminConvSignature = "";
+        await loadAdminConversations();
+
+    } catch (error) {
+        console.error(error);
+    } finally {
+        button.disabled = false;
+        input.focus();
+    }
+
+}
+
+// Runs every 4 seconds: refreshes the open chat, or just the unread badge.
+async function adminMessageTick() {
+
+    if (!currentAdmin || document.hidden) return;
+
+    adminChatTick++;
+
+    const onPage = $("admin-messages")?.classList.contains("active");
+
+    try {
+
+        if (onPage) {
+
+            await loadAdminConversations();
+
+            if (activeChatUserId) await loadAdminThread();
+
+        } else if (lastAdminUnread < 0 || adminChatTick % 5 === 0) {
+
+            const result = await adminAPI(
+                "adminMessageSummary",
+                { adminId: currentAdmin.adminId },
+                { silent: true }
+            );
+
+            updateAdminUnread(result.unread || 0, false);
+
+        }
+
+    } catch (error) {
+        // Ignore: try again on the next tick.
+    }
+
+}
+
+
+/* =========================================================
+   24D. USER PORTAL ACCESS (open / closed)
+========================================================= */
+
+let portalClosed = false;
+
+function renderPortalStatus(state) {
+
+    portalClosed = !!state.closed;
+
+    const badge = $("portalStateBadge");
+
+    if (badge) {
+        badge.textContent = portalClosed ? "Closed" : "Open";
+        badge.className = "status-badge " + (portalClosed ? "status-rejected" : "status-approved");
+    }
+
+    setText(
+        "portalStateText",
+        portalClosed
+            ? `Closed${state.closedAt ? " since " + state.closedAt : ""}${state.closedBy ? " by " + state.closedBy : ""}. Users cannot log in or register.`
+            : "Users can log in and make reservations."
+    );
+
+    const reason = $("portalReason");
+
+    if (reason) {
+        reason.value = portalClosed ? (state.reason || "") : reason.value;
+        reason.disabled = portalClosed;
+    }
+
+    const button = $("portalToggleBtn");
+
+    if (button) {
+        button.textContent = portalClosed ? "Reopen User Portal" : "Close User Portal";
+        button.className = portalClosed ? "admin-btn" : "danger-outline";
+    }
+
+}
+
+async function loadPortalStatus() {
+
+    try {
+        renderPortalStatus(await adminAPI("getPortalStatus", {}, { silent: true }));
+    } catch (error) {
+        // Keep what is shown.
+    }
+
+}
+
+async function submitPortalForm(event) {
+
+    event.preventDefault();
+
+    const closing = !portalClosed;
+    const reason = getValue("portalReason");
+
+    if (closing && reason.length < 5) {
+        showAdminToast("Please enter the reason for closing the user portal.", "error");
+        $("portalReason")?.focus();
+        return;
+    }
+
+    const ok = await uiConfirm(
+        closing
+            ? "Users will not be able to log in or register, and anyone logged in will be signed out on their next action. They will see your reason on the login page."
+            : "Users will be able to log in and register again.",
+        {
+            title: closing ? "Close the user portal?" : "Reopen the user portal?",
+            confirmText: closing ? "Close Portal" : "Reopen Portal",
+            danger: closing
+        }
+    );
+
+    if (!ok) return;
+
+    try {
+
+        const result = await adminAPI("adminSetPortalStatus", {
+            adminId: currentAdmin.adminId,
+            closed: closing,
+            reason
+        });
+
+        showAdminToast(result.message);
+
+        await loadPortalStatus();
+
+    } catch (error) {
+        console.error(error);
+    }
+
 }
 
 
@@ -2075,6 +3137,37 @@ function initializeAdminPortal() {
 
     // Login
     $("adminLoginForm")?.addEventListener("submit", adminLogin);
+    $("adminSignupForm")?.addEventListener("submit", adminSignup);
+    $("portalForm")?.addEventListener("submit", submitPortalForm);
+
+    // Activity log ("See all")
+    $("seeAllActivitiesBtn")?.addEventListener("click", openActivityLog);
+    $("closeActivityModal")?.addEventListener("click", closeActivityLog);
+    $("activitySearch")?.addEventListener("input", renderActivityLog);
+    $("activityTypeFilter")?.addEventListener("change", renderActivityLog);
+
+    // Messages (live chat)
+    $("conversationList")?.addEventListener("click", event => {
+        const item = event.target.closest("[data-conv-user]");
+        if (item) openAdminConversation(item.dataset.convUser);
+    });
+    $("convSearch")?.addEventListener("input", renderConversationList);
+    $("adminChatForm")?.addEventListener("submit", sendAdminReply);
+    $("adminChatInput")?.addEventListener("keydown", event => {
+        if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+            $("adminChatForm").requestSubmit();
+        }
+    });
+    $("adminChatInput")?.addEventListener("input", event => {
+        event.target.style.height = "auto";
+        event.target.style.height = Math.min(event.target.scrollHeight, 120) + "px";
+    });
+    setInterval(adminMessageTick, 6000);
+    $("authSwitchLink")?.addEventListener("click", event => {
+        event.preventDefault();
+        showAuthMode($("adminSignupForm").classList.contains("hidden") ? "signup" : "login");
+    });
 
     // Logout
     $("adminLogout")?.addEventListener("click", adminLogout);
@@ -2096,6 +3189,12 @@ function initializeAdminPortal() {
     $("addVenueBtn")?.addEventListener("click", openAddVenueModal);
     $("venueForm")?.addEventListener("submit", saveVenue);
 
+    $("openCreateAccountBtn")?.addEventListener("click", openAccountModal);
+    $("closeAccountModal")?.addEventListener("click", closeAccountModal);
+    $("cancelAccountBtn")?.addEventListener("click", closeAccountModal);
+    $("accountType")?.addEventListener("change", toggleAccountFields);
+    $("accountForm")?.addEventListener("submit", saveAccount);
+
     $("closeVenueModal")?.addEventListener("click", closeVenueModal);
     $("cancelVenueBtn")?.addEventListener("click", closeVenueModal);
 
@@ -2112,6 +3211,16 @@ function initializeAdminPortal() {
         "input",
         filterAdminReservations
     );
+
+    $("calendarStatusFilter")?.addEventListener("change", renderAdminCalendar);
+
+    // Keep "ongoing" up to date while the calendar is open.
+    setInterval(() => {
+        if ($("admin-calendar")?.classList.contains("active")) renderAdminCalendar();
+    }, 60000);
+
+    $("completedSearch")?.addEventListener("input", renderAdminCompleted);
+    $("completedVenueFilter")?.addEventListener("change", renderAdminCompleted);
 
     $("reservationStatusFilter")?.addEventListener(
         "change",
@@ -2136,6 +3245,11 @@ function initializeAdminPortal() {
     $("rejectReservationBtn")?.addEventListener(
         "click",
         rejectReservation
+    );
+
+    $("cancelReservationBtn")?.addEventListener(
+        "click",
+        cancelReservationByAdmin
     );
 
     $("approveCancellationBtn")?.addEventListener(
@@ -2397,3 +3511,130 @@ document.addEventListener(
     });
   };
 })();
+
+/* =========================================================
+   KEEP FILTERS AFTER A REFRESH
+   Search boxes, dropdown filters and date ranges are remembered in
+   this browser, so a page refresh does not reset them.
+========================================================= */
+
+(function () {
+
+    const KEY = "univenue_admin_filters";
+
+    const IDS = [
+    "venueSearch",
+    "venueStatusFilter",
+    "userSearch",
+    "userTypeFilter",
+    "userStatusFilter",
+    "reservationSearch",
+    "reservationStatusFilter",
+    "reservationVenueFilter",
+    "completedSearch",
+    "completedVenueFilter",
+    "calendarStatusFilter",
+    "convSearch",
+    "reportStartDate",
+    "reportEndDate"
+    ];
+
+    function read() {
+        try { return JSON.parse(localStorage.getItem(KEY)) || {}; }
+        catch (error) { return {}; }
+    }
+
+    function write(id, value) {
+        try {
+            const saved = read();
+            saved[id] = value;
+            localStorage.setItem(KEY, JSON.stringify(saved));
+        } catch (error) { /* storage blocked: filters just will not be remembered */ }
+    }
+
+    function setup() {
+
+        IDS.forEach(id => {
+
+            const el = document.getElementById(id);
+
+            if (!el) return;
+
+            const saved = read()[id];
+
+            if (saved !== undefined && saved !== "") el.value = saved;
+
+            const save = () => write(id, el.value);
+
+            el.addEventListener("input", save);
+            el.addEventListener("change", save);
+
+            // Dropdowns filled later from data (for example the venue list):
+            // pick the saved option as soon as it exists.
+            if (el.tagName === "SELECT") {
+
+                new MutationObserver(() => {
+
+                    const wanted = read()[id];
+
+                    if (wanted && el.value === "" &&
+                        Array.prototype.some.call(el.options, o => o.value === wanted)) {
+                        el.value = wanted;
+                        el.dispatchEvent(new Event("change"));
+                    }
+
+                }).observe(el, { childList: true });
+
+            }
+
+        });
+
+    }
+
+    window.getSavedFilter = function (id) {
+        return read()[id];
+    };
+
+    window.clearSavedFilters = function () {
+        try { localStorage.removeItem(KEY); } catch (error) { /* ignore */ }
+    };
+
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", setup);
+    } else {
+        setup();
+    }
+
+})();
+
+
+// All / Unread switch on the notifications page.
+document.addEventListener("click", event => {
+    const button = event.target.closest("[data-notif-filter]");
+    if (!button) return;
+    window.notifFilter = button.dataset.notifFilter;
+    document.querySelectorAll("[data-notif-filter]").forEach(b => b.classList.toggle("active", b === button));
+    renderAdminNotifications(adminNotifications);
+});
+
+
+// Click (or press Enter on) a reservation row to open its details window.
+document.addEventListener("click", event => {
+
+    const row = event.target.closest("tr[data-open-reservation]");
+
+    if (!row || event.target.closest("button, a, input, select, textarea, label")) return;
+
+    openReservationDetails(row.dataset.openReservation);
+
+});
+
+document.addEventListener("keydown", event => {
+
+    if (event.key !== "Enter" || event.target.tagName !== "TR") return;
+
+    const id = event.target.dataset && event.target.dataset.openReservation;
+
+    if (id) openReservationDetails(id);
+
+});
