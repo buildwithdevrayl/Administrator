@@ -289,6 +289,8 @@ function clearAdminSession() {
 }
 
 function showAdminLogin() {
+    clearReservationDraft();
+    clearVenueDraft();
     clearCachedData();
     if (window.clearSavedFilters) window.clearSavedFilters();
     activeChatUserId = "";
@@ -318,6 +320,15 @@ function showAdminApplication(restorePage = false) {
 
     // Fetch reservations early so that page opens instantly.
     adminAPI("adminGetReservations", { adminId: currentAdmin.adminId }, { silent: true }).catch(() => {});
+
+    // Reopen an unfinished venue form after a refresh.
+    if (restorePage) {
+        restoreVenueDraft();
+        restoreReservationDraft();
+    } else {
+        clearVenueDraft();
+        clearReservationDraft();
+    }
 }
 
 
@@ -925,7 +936,61 @@ function openAddVenueModal() {
 
 function closeVenueModal() {
     hideElement($("venueModal"));
+    clearVenueDraft();
 }
+
+/* ---- Keep the venue form if the page is refreshed by accident ---- */
+
+const VENUE_DRAFT_KEY = "uvVenueDraft";
+const VENUE_DRAFT_FIELDS = ["editVenueId", "venueName", "venueLocation", "venueCapacity",
+    "venueDescription", "venueFacilities", "venueStatus"];
+
+function saveVenueDraft() {
+    const modal = $("venueModal");
+    if (!modal || modal.classList.contains("hidden")) return;
+
+    const draft = {
+        fields: Object.fromEntries(VENUE_DRAFT_FIELDS.map(id => [id, $(id)?.value || ""])),
+        image: venueImageData,
+        removed: venueImageRemoved,
+        existingUrl: window._venueExistingUrl || ""
+    };
+
+    try {
+        localStorage.setItem(VENUE_DRAFT_KEY, JSON.stringify(draft));
+    } catch (error) {
+        // Storage is full: keep the text even if the picture does not fit.
+        try { localStorage.setItem(VENUE_DRAFT_KEY, JSON.stringify({ ...draft, image: "" })); } catch (e) { /* blocked */ }
+    }
+}
+
+function clearVenueDraft() {
+    try { localStorage.removeItem(VENUE_DRAFT_KEY); } catch (error) { /* ignore */ }
+}
+
+function restoreVenueDraft() {
+    let draft = null;
+    try { draft = JSON.parse(localStorage.getItem(VENUE_DRAFT_KEY)); } catch (error) { /* ignore */ }
+    if (!draft) return;
+
+    const editing = !!draft.fields.editVenueId;
+    setText("venueModalTitle", editing ? "Edit Venue" : "Add Venue");
+    setText("saveVenueBtn", editing ? "Update Venue" : "Save Venue");
+
+    resetVenueImage(draft.existingUrl);
+    VENUE_DRAFT_FIELDS.forEach(id => { if ($(id)) $(id).value = draft.fields[id] || ""; });
+
+    venueImageData = draft.image || "";
+    venueImageRemoved = !!draft.removed;
+    if (venueImageData || venueImageRemoved) updateVenueImagePreview(venueImageData);
+
+    showElement($("venueModal"));
+}
+
+["input", "change"].forEach(type => document.addEventListener(type, event => {
+    if (event.target.closest?.("#venueForm")) saveVenueDraft();
+}));
+window.addEventListener("pagehide", saveVenueDraft);
 
 /* ---- Venue picture upload ---- */
 
@@ -1004,6 +1069,7 @@ async function handleVenueImageChosen(event) {
         venueImageData = await resizeImageFile(file);
         venueImageRemoved = false;
         updateVenueImagePreview(venueImageData);
+        saveVenueDraft();
     } catch (error) {
         venueImageData = "";
         event.target.value = "";
@@ -1618,6 +1684,51 @@ function updateReservationVenueFilter() {
    17. RESERVATION DETAILS
 ========================================================= */
 
+/* ---- Keep the reservation window open after a refresh ---- */
+
+const RESERVATION_DRAFT_KEY = "uvReservationView";
+
+function saveReservationDraft() {
+    const modal = $("reservationModal");
+    if (!selectedReservation || !modal || modal.classList.contains("hidden")) return;
+    try {
+        localStorage.setItem(RESERVATION_DRAFT_KEY, JSON.stringify({
+            id: selectedReservation.reservationId,
+            remarks: $("adminRemarks")?.value || ""
+        }));
+    } catch (error) { /* storage blocked */ }
+}
+
+function clearReservationDraft() {
+    try { localStorage.removeItem(RESERVATION_DRAFT_KEY); } catch (error) { /* ignore */ }
+}
+
+async function restoreReservationDraft() {
+    let draft = null;
+    try { draft = JSON.parse(localStorage.getItem(RESERVATION_DRAFT_KEY)); } catch (error) { /* ignore */ }
+    if (!draft) return;
+
+    try {
+        const result = await adminAPI("adminGetReservations", { adminId: currentAdmin.adminId }, { silent: true });
+        adminReservations = result.reservations || [];
+    } catch (error) {
+        return;   // keep the draft and try again on the next refresh
+    }
+
+    if (!adminReservations.some(item => String(item.reservationId) === String(draft.id))) {
+        clearReservationDraft();
+        return;
+    }
+
+    openReservationDetails(draft.id);
+    setInput("adminRemarks", draft.remarks);
+    saveReservationDraft();
+}
+
+document.addEventListener("input", event => {
+    if (event.target.id === "adminRemarks") saveReservationDraft();
+});
+
 function openReservationDetails(reservationId) {
 
     selectedReservation = adminReservations.find(
@@ -1682,11 +1793,13 @@ function openReservationDetails(reservationId) {
     $("cancelReservationBtn")?.classList.toggle("hidden", !cancellable);
 
     showElement($("reservationModal"));
+    saveReservationDraft();
 }
 
 function closeReservationDetails() {
 
     hideElement($("reservationModal"));
+    clearReservationDraft();
 
     selectedReservation = null;
 }
@@ -2009,7 +2122,9 @@ function renderAdminCalendar() {
                     !statusFilter ||
                     (statusFilter === "reserved"
                         ? calendarPhase(item) === "approved"
-                        : calendarPhase(item) === statusFilter)
+                        : statusFilter === "ongoing"
+                            ? isOngoing(item)
+                            : calendarPhase(item) === statusFilter)
                 )
             )
             .sort((a, b) => String(a.startTime).localeCompare(String(b.startTime)));
@@ -2363,15 +2478,61 @@ async function markAllAdminNotificationsRead() {
 // Data of the report currently shown (used by Save as PDF).
 let lastReport = null;
 
+// The chosen period as a date range, or null while it is incomplete.
+function reportRange() {
+    const period = getValue("reportPeriod") || "all";
+
+    if (period === "date") {
+        const day = getValue("reportDate");
+        return day ? { startDate: day, endDate: day, label: formatDate(day) } : null;
+    }
+
+    if (period === "month") {
+        const month = getValue("reportMonth");
+        if (!/^\d{4}-\d{2}$/.test(month)) return null;
+        const label = new Date(month + "-01T00:00:00").toLocaleDateString("en-US", { month: "long", year: "numeric" });
+        return { startDate: month + "-01", endDate: month + "-31", label };
+    }
+
+    if (period === "year") {
+        const year = getValue("reportYear");
+        if (!/^\d{4}$/.test(year)) return null;
+        return { startDate: year + "-01-01", endDate: year + "-12-31", label: "Year " + year };
+    }
+
+    return { startDate: "", endDate: "", label: "All dates" };
+}
+
+function matchesReportStatus(item, status) {
+    if (!status) return true;
+    if (status === "completed") return isCompleted(item);
+    if (status === "reserved") return normalizeStatus(item.status) === "approved" && !isCompleted(item);
+    return normalizeStatus(item.status) === status;
+}
+
+function onReportFilterChange() {
+    const period = getValue("reportPeriod");
+    $("reportDateField").hidden = period !== "date";
+    $("reportMonthField").hidden = period !== "month";
+    $("reportYearField").hidden = period !== "year";
+    if (period === "year" && !getValue("reportYear")) $("reportYear").value = new Date().getFullYear();
+
+    lastReport = null;   // never save a report that does not match the filters
+    if (reportRange()) generateAdminReport();
+}
+
 async function generateAdminReport() {
 
-    const startDate = getValue("reportStartDate");
-    const endDate = getValue("reportEndDate");
+    const range = reportRange();
 
-    if (startDate && endDate && startDate > endDate) {
-        showAdminToast("Start date cannot be later than end date.", "error");
+    if (!range) {
+        showAdminToast("Choose the date, month or year first.", "error");
         return;
     }
+
+    const { startDate, endDate } = range;
+    const status = getValue("reportStatus");
+    const statusName = $("reportStatus").selectedOptions[0].textContent;
 
     try {
 
@@ -2381,7 +2542,7 @@ async function generateAdminReport() {
             endDate
         });
 
-        const rows = result.reservations || [];
+        const rows = (result.reservations || []).filter(item => matchesReportStatus(item, status));
 
         // Reserved = approved and still upcoming. Completed = approved and finished.
         const reserved = rows.filter(item => normalizeStatus(item.status) === "approved" && !isCompleted(item));
@@ -2410,8 +2571,8 @@ async function generateAdminReport() {
         lastReport = {
             summary: report,
             rows,
-            startDate,
-            endDate
+            period: range.label,
+            status: statusName
         };
 
         showAdminToast("Report generated successfully.");
@@ -2507,10 +2668,6 @@ function exportAdminReport() {
     const pageWidth = doc.internal.pageSize.getWidth();
     const summary = lastReport.summary || {};
 
-    const range =
-        lastReport.startDate || lastReport.endDate
-            ? `${lastReport.startDate || "Beginning"}  to  ${lastReport.endDate || "Latest"}`
-            : "All dates";
 
     const generated = new Date().toLocaleString("en-PH", {
         year: "numeric", month: "long", day: "numeric",
@@ -2523,7 +2680,7 @@ function exportAdminReport() {
 
     doc.setFont("helvetica", "normal");
     doc.setFontSize(10);
-    doc.text(`Event date range: ${range}`, 40, 66);
+    doc.text(`Period: ${lastReport.period}     Status: ${lastReport.status}`, 40, 66);
     doc.text(`Generated: ${generated}`, 40, 80);
     doc.text(
         `Generated by: ${(currentAdmin && currentAdmin.adminName) || "Administrator"}`,
@@ -2587,11 +2744,55 @@ function exportAdminReport() {
 
     });
 
-    const stamp = new Date().toISOString().slice(0, 10);
-
-    doc.save(`University_Venue_Reservation_Report_${stamp}.pdf`);
+    doc.save(reportFileName("pdf"));
 
     showAdminToast("Report saved as PDF.");
+}
+
+
+function reportFileName(extension) {
+    const part = `${lastReport.status}_${lastReport.period}`.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_|_$/g, "");
+    return `Venue_Report_${part}.${extension}`;
+}
+
+function reportTable() {
+    const head = ["Request ID", "Event", "Requester", "Venue", "Date", "Time", "Attendees", "Status"];
+    const body = lastReport.rows.map(item => [
+        item.reservationId, item.eventName, item.requesterName, item.venueName, item.eventDate,
+        `${formatTime(item.startTime)} - ${formatTime(item.endTime)}`, item.expectedAttendees,
+        isCompleted(item) ? "Completed" : (normalizeStatus(item.status) === "approved" ? "Reserved" : statusLabel(item.status))
+    ]);
+    return [head, ...body];
+}
+
+function downloadReport(content, type, extension) {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob(["\ufeff" + content], { type }));
+    link.download = reportFileName(extension);
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function exportReportFile(kind) {
+    if (!lastReport || !lastReport.rows.length) {
+        showAdminToast("Generate a report with records first.", "error");
+        return;
+    }
+
+    if (kind === "csv") {
+        // A leading quote stops Excel from running text as a formula.
+        const cell = value => `"${String(value ?? "").replace(/^[=+\-@]/, "'$&").replace(/"/g, '""')}"`;
+        downloadReport(reportTable().map(row => row.map(cell).join(",")).join("\r\n"), "text/csv;charset=utf-8", "csv");
+    } else {
+        const rows = reportTable().map((row, i) =>
+            `<tr>${row.map(v => `<${i ? "td" : "th"}>${escapeHTML(v)}</${i ? "td" : "th"}>`).join("")}</tr>`).join("");
+        downloadReport(`<html><head><meta charset="utf-8"></head><body>
+            <h2>University Event Venue Reservation Report</h2>
+            <p>Period: ${escapeHTML(lastReport.period)}<br>Status: ${escapeHTML(lastReport.status)}</p>
+            <table border="1" cellspacing="0" cellpadding="4">${rows}</table></body></html>`, "application/msword", "doc");
+    }
+
+    showAdminToast("Report saved.");
 }
 
 
@@ -2935,36 +3136,44 @@ async function adminMessageTick() {
 
 let portalClosed = false;
 
+function portalWhen(value) {
+    return value ? `${formatDate(value.slice(0, 10))}, ${formatTime(value.slice(11, 16))}` : "";
+}
+
 function renderPortalStatus(state) {
 
     portalClosed = !!state.closed;
+    const scheduled = state.scheduledCloseAt || "";
+    const openAt = state.openAt || "";
 
     const badge = $("portalStateBadge");
 
     if (badge) {
-        badge.textContent = portalClosed ? "Closed" : "Open";
-        badge.className = "status-badge " + (portalClosed ? "status-rejected" : "status-approved");
+        badge.textContent = portalClosed ? "Closed" : (scheduled ? "Scheduled" : "Open");
+        badge.className = "status-badge " + (portalClosed ? "status-rejected" : (scheduled ? "status-pending" : "status-approved"));
     }
 
     setText(
         "portalStateText",
         portalClosed
-            ? `Closed${state.closedAt ? " since " + state.closedAt : ""}${state.closedBy ? " by " + state.closedBy : ""}. Users cannot log in or register.`
-            : "Users can log in and make reservations."
+            ? `Closed${state.closedBy ? " by " + state.closedBy : ""}. ${openAt ? "Opens again " + portalWhen(openAt) + "." : "Stays closed until you open it."}`
+            : scheduled
+                ? `Open now. Closes ${portalWhen(scheduled)}${openAt ? ", opens again " + portalWhen(openAt) : ""}.`
+                : "Users can log in and make reservations."
     );
 
-    const reason = $("portalReason");
-
-    if (reason) {
-        reason.value = portalClosed ? (state.reason || "") : reason.value;
-        reason.disabled = portalClosed;
+    if ($("portalReason") && (portalClosed || scheduled)) $("portalReason").value = state.reason || "";
+    if ($("portalCloseAt")) {
+        $("portalCloseAt").value = scheduled.replace(" ", "T");
+        $("portalCloseAt").disabled = portalClosed;
     }
+    if ($("portalOpenAt")) $("portalOpenAt").value = openAt.replace(" ", "T");
 
-    const button = $("portalToggleBtn");
-
-    if (button) {
-        button.textContent = portalClosed ? "Reopen User Portal" : "Close User Portal";
-        button.className = portalClosed ? "admin-btn" : "danger-outline";
+    if ($("portalCloseBtn")) $("portalCloseBtn").hidden = portalClosed;
+    if ($("portalScheduleBtn")) $("portalScheduleBtn").textContent = portalClosed ? "Save Reopen Date" : "Save Schedule";
+    if ($("portalOpenBtn")) {
+        $("portalOpenBtn").hidden = !portalClosed && !scheduled;
+        $("portalOpenBtn").textContent = portalClosed ? "Open Now" : "Cancel Schedule";
     }
 
 }
@@ -2983,25 +3192,32 @@ async function submitPortalForm(event) {
 
     event.preventDefault();
 
-    const closing = !portalClosed;
-    const reason = getValue("portalReason");
+    let mode = event.submitter?.value || "schedule";
+    // While closed, saving a date keeps it closed and changes when it reopens.
+    if (mode === "schedule" && portalClosed) mode = "close";
 
-    if (closing && reason.length < 5) {
+    const reason = getValue("portalReason");
+    const closeAt = getValue("portalCloseAt");
+    const openAt = getValue("portalOpenAt");
+
+    if (mode !== "open" && reason.length < 5) {
         showAdminToast("Please enter the reason for closing the user portal.", "error");
         $("portalReason")?.focus();
         return;
     }
 
-    const ok = await uiConfirm(
-        closing
-            ? "Users will not be able to log in or register, and anyone logged in will be signed out on their next action. They will see your reason on the login page."
-            : "Users will be able to log in and register again.",
-        {
-            title: closing ? "Close the user portal?" : "Reopen the user portal?",
-            confirmText: closing ? "Close Portal" : "Reopen Portal",
-            danger: closing
-        }
-    );
+    if (mode === "schedule" && !closeAt) {
+        showAdminToast("Please choose the date and time to close.", "error");
+        return;
+    }
+
+    const text = {
+        schedule: ["Save this schedule?", "The user portal will close and reopen at the times you chose.", "Save Schedule"],
+        close: ["Close the user portal?", "Users cannot log in or register while it is closed.", "Confirm"],
+        open: ["Open the user portal?", "This also removes any closing schedule.", "Confirm"]
+    }[mode];
+
+    const ok = await uiConfirm(text[1], { title: text[0], confirmText: text[2], danger: mode === "close" });
 
     if (!ok) return;
 
@@ -3009,11 +3225,16 @@ async function submitPortalForm(event) {
 
         const result = await adminAPI("adminSetPortalStatus", {
             adminId: currentAdmin.adminId,
-            closed: closing,
-            reason
+            mode,
+            closed: mode === "close",
+            reason,
+            closeAt,
+            openAt
         });
 
         showAdminToast(result.message);
+
+        if (mode === "open") $("portalForm").reset();
 
         await loadPortalStatus();
 
@@ -3304,6 +3525,11 @@ function initializeAdminPortal() {
         exportAdminReport
     );
 
+    $("exportExcelBtn")?.addEventListener("click", () => exportReportFile("csv"));
+    $("exportWordBtn")?.addEventListener("click", () => exportReportFile("doc"));
+    ["reportStatus", "reportPeriod", "reportDate", "reportMonth", "reportYear"].forEach(id =>
+        $(id)?.addEventListener("change", onReportFilterChange));
+
     // Settings
     $("adminProfileForm")?.addEventListener(
         "submit",
@@ -3316,7 +3542,7 @@ function initializeAdminPortal() {
     );
 
     // Close modals when clicking outside
-    ["venueModal", "reservationModal"].forEach(id => {
+    ["reservationModal"].forEach(id => {
 
         $(id)?.addEventListener("click", event => {
             if (event.target.id === id) {
@@ -3324,6 +3550,7 @@ function initializeAdminPortal() {
 
                 if (id === "reservationModal") {
                     selectedReservation = null;
+                    clearReservationDraft();
                 }
             }
         });

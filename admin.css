@@ -2657,3 +2657,35 @@ tr.clickable-row:focus-visible {
 
 /* Keep the initials visible when the name is hidden on phones. */
 .admin-user .admin-profile .admin-avatar { display: grid; }
+
+/* ---------- user portal schedule ---------- */
+.portal-access input { margin-bottom: 4px; color: var(--text); }
+.portal-buttons { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+.portal-buttons [hidden] { display: none; }
+[data-theme="dark"] .portal-access input { color-scheme: dark; }
+
+/* ---------- "Ongoing now" is purple, so it differs from green Reserved ---------- */
+.calendar-grid .calendar-event.ongoing {
+  --ev-bg: #7c3aed;
+  --ev-fg: #ffffff;
+  --ev-bar: #c4b5fd;
+  box-shadow: 0 0 0 2px #a78bfa, 0 0 12px #8b5cf6;
+}
+.ongoing-dot, .legend-ongoing {
+  background: #8b5cf6 !important;
+  box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.35) !important;
+}
+.today-item.ongoing,
+[data-theme="dark"] .today-item.ongoing {
+  border-color: #8b5cf6;
+  background: rgba(139, 92, 246, 0.14);
+}
+.today-badge.ongoing,
+[data-theme="dark"] .today-badge.ongoing {
+  background: #7c3aed;
+  color: #ffffff;
+}
+
+/* ---------- report filters and save buttons ---------- */
+.report-save { display: flex; flex-wrap: wrap; gap: 8px; }
+.admin-filters label[hidden] { display: none; }
